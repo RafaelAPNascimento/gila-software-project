@@ -46,8 +46,9 @@ class CatalogErrors extends ResponseEntityExceptionHandler {
     @Override
     protected ResponseEntity<Object> handleHttpMessageNotReadable(HttpMessageNotReadableException exception,
             HttpHeaders headers, HttpStatusCode status, WebRequest request) {
-        return handleExceptionInternal(exception, problem(400, "INVALID_REQUEST", "Invalid JSON request body."),
-                headers, status, request);
+        ProblemDetail problem = problem(400, "VALIDATION_ERROR", "Invalid JSON request body.");
+        problem.setProperty("errors", List.of(new FieldIssue("body", "Invalid JSON request body.")));
+        return handleExceptionInternal(exception, problem, headers, status, request);
     }
 
     @Override

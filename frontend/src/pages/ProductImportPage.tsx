@@ -44,7 +44,7 @@ export default function ProductImportPage() {
   }
 
   return (
-    <Container component="main" maxWidth="sm" sx={{ py: 8 }}>
+    <Container maxWidth="sm" disableGutters>
       <Stack spacing={3}>
         <Typography component="h1" variant="h4">Import products</Typography>
         <Typography>Upload a CSV file up to 5 MB. Importing an existing SKU adds to its available stock.</Typography>

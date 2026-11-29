@@ -10,7 +10,7 @@ docker compose up --build -d
 
 Open [http://localhost:8080](http://localhost:8080) for the frontend. It serves the app and forwards `/api/` to the backend. PostgreSQL and the Java services are reachable within the Compose network. Copy `.env.example` to `.env` to override the local defaults, including the frontend port.
 
-The catalog API supports product creation, retrieval, replacement, soft deletion, and paginated search under `/api/v1/products`. Product creation initializes stock. Stock and SKU cannot be edited through the catalog. Inventory and customer operations are internal. Checkout and mock payment behavior are planned.
+The frontend supports catalog search, product management, CSV import, and checkout. Product creation initializes stock. Stock and SKU cannot be edited through catalog updates. Inventory and customer operations are internal.
 
 Swagger UI at `/api-docs/` serves the original [commerce](contracts/ecommerce-api.yaml) and [payment](contracts/payment-api.yaml) contracts. The backend uses Flyway for PostgreSQL migrations and Hibernate for schema validation.
 
@@ -35,3 +35,11 @@ curl -F 'file=@rules/Code Challenge E-Commerce.csv;type=text/csv' http://localho
 ```
 
 The importer checks the file structure before saving any records. Each valid record commits independently. The response counts created, updated, and failed records. An unexpected interruption may leave earlier records committed. Uploading the same file again adds stock again for existing products. Check inventory before retrying an interrupted upload.
+
+## Checkout and simulated payments
+
+Checkout calculates totals from current catalog prices and reserves stock before contacting the mock. An explicit decline returns the reserved stock. A timeout or other unverified outcome leaves the order pending and stock reserved. An order may stay pending indefinitely because there is no automatic reconciliation or expiry.
+
+The frontend saves the active checkout in the browser session. After an uncertain response, use the checkout screen to check the same attempt. That sends the original request and UUID without starting another payment for an existing order.
+
+The mock defaults to `PAYMENT_MODE=APPROVED`. Set `PAYMENT_MODE=DECLINED` to test stock restoration, or `PAYMENT_MODE=ERROR` to test a pending order. Set `PAYMENT_DELAY_MS` above the backend read timeout (3000 ms by default) to simulate a late response. Apply changes with `docker compose up -d payment-mock`. The mock stores results in memory, which is cleared on restart.

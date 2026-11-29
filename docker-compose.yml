@@ -15,6 +15,9 @@ services:
 
   payment-mock:
     build: ./payment-mock
+    environment:
+      PAYMENT_MODE: ${PAYMENT_MODE:-APPROVED}
+      PAYMENT_DELAY_MS: ${PAYMENT_DELAY_MS:-0}
 
   backend:
     build: ./backend
@@ -22,6 +25,9 @@ services:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-gila}
       SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-gila}
       SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-gila}
+      PAYMENT_BASE_URL: ${PAYMENT_BASE_URL:-http://payment-mock:8080}
+      PAYMENT_CONNECT_TIMEOUT_MS: ${PAYMENT_CONNECT_TIMEOUT_MS:-1000}
+      PAYMENT_READ_TIMEOUT_MS: ${PAYMENT_READ_TIMEOUT_MS:-3000}
     depends_on:
       postgres:
         condition: service_healthy

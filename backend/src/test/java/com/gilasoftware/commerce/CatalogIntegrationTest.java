@@ -2,11 +2,14 @@ package com.gilasoftware.commerce;
 
 import com.gilasoftware.commerce.customer.CustomerService;
 import com.gilasoftware.commerce.inventory.InventoryService;
+import com.gilasoftware.commerce.payment.PaymentClient;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -19,15 +22,22 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 import static org.springframework.http.MediaType.APPLICATION_JSON;
 import static org.springframework.http.MediaType.APPLICATION_PROBLEM_JSON;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -58,10 +68,11 @@ class CatalogIntegrationTest {
     @Autowired InventoryService inventory;
     @Autowired CustomerService customers;
     @Autowired TransactionTemplate transaction;
+    @MockitoBean PaymentClient payments;
 
     @BeforeEach
     void resetDatabase() {
-        database.sql("TRUNCATE import_error, inventory, product, customer RESTART IDENTITY").update();
+        database.sql("TRUNCATE order_item, orders, import_error, inventory, product, customer RESTART IDENTITY").update();
     }
 
     @Test
@@ -214,6 +225,117 @@ class CatalogIntegrationTest {
                 .andExpect(status().isUnsupportedMediaType());
         http.perform(multipart(PRODUCTS + "/import").file(csv(new byte[5 * 1024 * 1024 + 1])))
                 .andExpect(status().isPayloadTooLarge()).andExpect(jsonPath("$.code").value("UPLOAD_TOO_LARGE"));
+    }
+
+    @Test
+    void confirmsWithCurrentPriceAndReplaysThePersistedSnapshot() throws Exception {
+        create("Desk", "A1", 2);
+        UUID key = UUID.randomUUID();
+        when(payments.charge(anyLong(), any())).thenAnswer(invocation -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            assertThat(database.sql("SELECT status FROM orders").query(String.class).single()).isEqualTo("PENDING_PAYMENT");
+            assertThat(invocation.<BigDecimal>getArgument(1)).isEqualByComparingTo("59.98");
+            return PaymentClient.Outcome.APPROVED;
+        });
+        http.perform(order(key, "{\"productId\":1,\"quantity\":2}"))
+                .andExpect(status().isCreated()).andExpect(header().doesNotExist("Location"))
+                .andExpect(jsonPath("$.status").value("CONFIRMED"))
+                .andExpect(jsonPath("$.total").value(59.98))
+                .andExpect(jsonPath("$.items[0].name").value("Desk"))
+                .andExpect(jsonPath("$.customer").doesNotExist());
+        http.perform(put(PRODUCTS + "/1").contentType(APPLICATION_JSON).content(DETAILS.replace("29.99", "20.00")))
+                .andExpect(status().isOk());
+        http.perform(order(key, "{\"productId\":9,\"quantity\":1}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("CONFIRMED"))
+                .andExpect(jsonPath("$.items[0].unitPrice").value(29.99));
+        assertThat(inventory.availableStock(Set.of(1L))).containsEntry(1L, 0);
+        verify(payments).charge(anyLong(), any());
+    }
+
+    @Test
+    void declineRestoresStockExactlyOnceEvenAfterDeletion() throws Exception {
+        create("Desk", "A1", 1);
+        UUID key = UUID.randomUUID();
+        String item = "{\"productId\":1,\"quantity\":1}";
+        when(payments.charge(anyLong(), any())).thenAnswer(invocation -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            http.perform(delete(PRODUCTS + "/1")).andExpect(status().isNoContent());
+            return PaymentClient.Outcome.DECLINED;
+        });
+        http.perform(order(key, item)).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("PAYMENT_FAILED"));
+        http.perform(order(key, item)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PAYMENT_FAILED"));
+        assertThat(inventory.availableStock(Set.of(1L))).containsEntry(1L, 1);
+        verify(payments).charge(anyLong(), any());
+    }
+
+    @Test
+    void concurrentDuplicateKeyReturnsTheSamePendingOrderAndReservesOnce() throws Exception {
+        create("Desk", "A1", 1);
+        UUID key = UUID.randomUUID();
+        String item = "{\"productId\":1,\"quantity\":1}";
+        var charging = new CountDownLatch(1);
+        var replayed = new CountDownLatch(1);
+        when(payments.charge(anyLong(), any())).thenAnswer(invocation -> {
+            charging.countDown();
+            assertThat(replayed.await(10, TimeUnit.SECONDS)).isTrue();
+            return PaymentClient.Outcome.UNKNOWN;
+        });
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var first = executor.submit(() -> http.perform(order(key, item)).andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.id").value(1)).andExpect(jsonPath("$.status").value("PENDING_PAYMENT")));
+            try {
+                assertThat(charging.await(10, TimeUnit.SECONDS)).isTrue();
+                http.perform(order(key, item)).andExpect(status().isOk())
+                        .andExpect(jsonPath("$.id").value(1)).andExpect(jsonPath("$.status").value("PENDING_PAYMENT"));
+            } finally {
+                replayed.countDown();
+            }
+            first.get(10, TimeUnit.SECONDS);
+        }
+        assertThat(inventory.availableStock(Set.of(1L))).containsEntry(1L, 0);
+        verify(payments).charge(anyLong(), any());
+    }
+
+    @Test
+    void onlyOneConcurrentBuyerGetsTheLastUnit() throws Exception {
+        create("Desk", "A1", 1);
+        when(payments.charge(anyLong(), any())).thenReturn(PaymentClient.Outcome.APPROVED);
+        var responses = race(() -> http.perform(order(UUID.randomUUID(), "{\"productId\":1,\"quantity\":1}"))
+                .andReturn().getResponse().getStatus());
+        assertThat(responses).containsExactlyInAnyOrder(201, 409);
+        verify(payments).charge(anyLong(), any());
+    }
+
+    @Test
+    void insufficientStockRollsBackOtherItemsAndSkipsPayment() throws Exception {
+        create("Desk", "A1", 1);
+        create("Chair", "A2", 0);
+        UUID key = UUID.randomUUID();
+        http.perform(order(key, "{\"productId\":2,\"quantity\":1},{\"productId\":1,\"quantity\":1}"))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("INSUFFICIENT_STOCK"))
+                .andExpect(jsonPath("$.productId").value(2));
+        assertThat(inventory.availableStock(Set.of(1L))).containsEntry(1L, 1);
+        assertThat(database.sql("SELECT count(*) FROM orders").query(Long.class).single()).isZero();
+        verifyNoInteractions(payments);
+    }
+
+    @Test
+    void rejectsDuplicateItemsAndUnexpectedCheckoutFields() throws Exception {
+        http.perform(order(UUID.randomUUID(), "{\"productId\":1,\"quantity\":1},{\"productId\":1,\"quantity\":2}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.errors[0].field").value("items"));
+        http.perform(order(UUID.randomUUID(), "{\"productId\":1,\"quantity\":1,\"price\":1}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("VALIDATION_ERROR"));
+        verifyNoInteractions(payments);
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder order(UUID key, String items) {
+        return post("/api/v1/orders").header("Idempotency-Key", key).contentType(APPLICATION_JSON)
+                .content("""
+                        {"customer":{"name":"Buyer","email":" BUYER@example.com "},"items":[%s]}
+                        """.formatted(items));
     }
 
     private static MockMultipartFile csv(byte[] bytes) {

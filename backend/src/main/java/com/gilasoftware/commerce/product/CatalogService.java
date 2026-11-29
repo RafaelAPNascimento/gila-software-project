@@ -79,6 +79,18 @@ public class CatalogService {
         CREATED, UPDATED, PRODUCT_DELETED
     }
 
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public Optional<PurchasableProduct> lockForCheckout(long id) {
+        Product product = products.find(Product.class, id, LockModeType.PESSIMISTIC_READ);
+        if (product == null || product.deletedAt != null) {
+            return Optional.empty();
+        }
+        return Optional.of(new PurchasableProduct(product.name, product.sku, product.price));
+    }
+
+    public record PurchasableProduct(String name, String sku, java.math.BigDecimal price) {
+    }
+
     @Transactional(readOnly = true)
     public ProductResponse get(long id) {
         return response(active(products.find(Product.class, id)));
