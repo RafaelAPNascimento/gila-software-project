@@ -1,45 +1,78 @@
-# gila-software-project
+# Gila Commerce
+
+A local e-commerce application with product management and search, CSV import, and checkout with simulated payments.
 
 ## Run locally
 
-With Docker and Docker Compose installed, run:
+Install Docker with Compose v2, then run from the repository root:
 
 ```sh
-docker compose up --build -d
+docker compose up --build -d --wait
 ```
 
-Open [http://localhost:8080](http://localhost:8080) for the frontend. It serves the app and forwards `/api/` to the backend. PostgreSQL and the Java services are reachable within the Compose network. Copy `.env.example` to `.env` to override the local defaults, including the frontend port.
+Open [the storefront](http://localhost:8080) or [Swagger UI](http://localhost:8080/api-docs/). Swagger UI serves the original [commerce](contracts/ecommerce-api.yaml) and [payment](contracts/payment-api.yaml) contracts. The payment mock, backend, and PostgreSQL are internal to the Compose network.
 
-The frontend supports catalog search, product management, CSV import, and checkout. Product creation initializes stock. Stock and SKU cannot be edited through catalog updates. Inventory and customer operations are internal.
-
-Swagger UI at `/api-docs/` serves the original [commerce](contracts/ecommerce-api.yaml) and [payment](contracts/payment-api.yaml) contracts. The backend uses Flyway for PostgreSQL migrations and Hibernate for schema validation.
-
-To check the Java services once startup completes and then stop the stack:
+Compose waits for PostgreSQL health. The Java services can take a few more seconds to accept requests. If the storefront returns a gateway error during startup, check readiness and reload:
 
 ```sh
+docker compose ps
 docker compose exec -T frontend wget -qO- http://backend:8080/actuator/health
 docker compose exec -T frontend wget -qO- http://payment-mock:8080/actuator/health
-docker compose down
 ```
 
-For frontend development, run `nvm use`, `npm ci --ignore-scripts`, and `npm run dev` from `frontend/`. Run `npm run build` there to type-check and bundle. Each Java project has its own Maven Wrapper. With JDK 25, run `./mvnw verify` from `backend/` or `payment-mock/`. The backend integration tests require Docker to start PostgreSQL through Testcontainers.
+Both health endpoints return `UP` when ready. Copy [`.env.example`](.env.example) to `.env` to override local defaults, including the frontend port. Use `docker compose down` to stop the stack and preserve PostgreSQL data. Use `docker compose down --volumes` only to reset the local database.
 
-## Example CSV
+## Try the application
 
-The [supplied example CSV](rules/Code%20Challenge%20E-Commerce.csv) was downloaded on November 25, 2026.
+1. Open **Import CSV** and upload the [supplied sample](rules/Code%20Challenge%20E-Commerce.csv), downloaded on **November 25, 2026**. On an empty database, expect 97 records, 84 products created, and 13 failed records.
+2. Open **Catalog**, search for a product, and add it to the cart. **Manage products** supports creation, editing, and soft deletion.
+3. Open **Cart**, enter a name and email, and place the order. The mock approves by default. Checkout uses the current catalog prices, so the final amount can differ from the cart estimate.
 
-Upload it from the frontend or send it directly to the API:
+To upload the same sample through the API:
 
 ```sh
 curl -F 'file=@rules/Code Challenge E-Commerce.csv;type=text/csv' http://localhost:8080/api/v1/products/import
 ```
 
-The importer checks the file structure before saving any records. Each valid record commits independently. The response counts created, updated, and failed records. An unexpected interruption may leave earlier records committed. Uploading the same file again adds stock again for existing products. Check inventory before retrying an interrupted upload.
+The importer checks file structure before saving any records, then commits each valid row independently. An interrupted import may leave earlier records committed. Uploading the same file again adds stock again for existing SKUs. Check inventory before retrying an interrupted upload.
 
-## Checkout and simulated payments
+### Simulate payment outcomes
 
-Checkout calculates totals from current catalog prices and reserves stock before contacting the mock. An explicit decline returns the reserved stock. A timeout or other unverified outcome leaves the order pending and stock reserved. An order may stay pending indefinitely because there is no automatic reconciliation or expiry.
+| Setting | Expected outcome |
+| --- | --- |
+| `PAYMENT_MODE=APPROVED` | Confirmed order, reserved stock stays deducted |
+| `PAYMENT_MODE=DECLINED` | Failed payment, reserved stock is restored |
+| `PAYMENT_MODE=ERROR` | Pending order, stock remains reserved |
+| `PAYMENT_MODE=APPROVED` with `PAYMENT_DELAY_MS=4500` | Pending order with the default 3000 ms backend read timeout |
 
-The frontend saves the active checkout in the browser session. After an uncertain response, use the checkout screen to check the same attempt. That sends the original request and UUID without starting another payment for an existing order.
+Set the values in `.env` and apply them with `docker compose up -d payment-mock`. Use a new checkout attempt to exercise each outcome. The frontend saves an active attempt in the browser session. After an uncertain response, **Check with the same order attempt** resends the original request and UUID. An existing order returns its current status without starting a second payment.
 
-The mock defaults to `PAYMENT_MODE=APPROVED`. Set `PAYMENT_MODE=DECLINED` to test stock restoration, or `PAYMENT_MODE=ERROR` to test a pending order. Set `PAYMENT_DELAY_MS` above the backend read timeout (3000 ms by default) to simulate a late response. Apply changes with `docker compose up -d payment-mock`. The mock stores results in memory, which is cleared on restart.
+## Architecture
+
+```mermaid
+flowchart LR
+    Browser -->|HTTP| Frontend["Nginx / React"]
+    Frontend -->|"/api/"| Backend["Spring Boot commerce backend"]
+    Backend -->|Local transactions / Flyway| Database[("PostgreSQL 18")]
+    Backend -->|"HTTP outside database transactions"| Payment["Spring Boot payment mock"]
+```
+
+- The Java 25 backend is a modular monolith. Catalog, inventory, customer, orders, payment integration, and CSV import have separate responsibilities. Shared PostgreSQL transactions keep related writes atomic without introducing distributed transactions.
+- The catalog uses database-backed filters and pagination. Soft deletion keeps the SKU reserved and preserves inventory and order history. Catalog updates leave SKU and stock unchanged.
+- Checkout commits the order, price snapshots, and inventory reservation before calling payment. A separate guarded transaction finalizes the order or restores stock on a definitive decline. A single local transaction across the whole flow would hold database locks during network I/O.
+- CSV import parses the file first and uses per-row transactions. A single transaction for the full file would discard valid rows when individual records fail.
+- The payment mock keeps results in memory. This makes approval, decline, and timeout behavior reproducible locally. Restarting the mock clears its results.
+
+See [BUGS.md](BUGS.md) for known issues and accepted limitations.
+
+## Tests and development
+
+Run with JDK 25, Node 26.13.1, and Docker running. Backend tests use Testcontainers with real PostgreSQL.
+
+```sh
+(cd backend && ./mvnw verify)
+(cd payment-mock && ./mvnw verify)
+(cd frontend && npm ci --ignore-scripts && npm run build)
+```
+
+For frontend development, run `nvm use` and `npm run dev` from `frontend/` after installing dependencies. Vite proxies API calls to the running Compose storefront on the default port 8080.
