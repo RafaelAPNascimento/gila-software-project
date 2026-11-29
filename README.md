@@ -10,7 +10,7 @@ Install Docker with Compose v2, then run from the repository root:
 docker compose up --build -d --wait
 ```
 
-Open [the storefront](http://localhost:8080) or [Swagger UI](http://localhost:8080/api-docs/). Swagger UI serves the original [commerce](contracts/ecommerce-api.yaml) and [payment](contracts/payment-api.yaml) contracts. The payment mock, backend, and PostgreSQL are internal to the Compose network.
+Open [the storefront](http://localhost:8080) or [Swagger UI](http://localhost:8080/api-docs/). Swagger UI serves the original [commerce](contracts/ecommerce-api.yaml) and [payment](contracts/payment-api.yaml) contracts. The payment mock and backend are internal to the Compose network. For local tools such as pgAdmin, PostgreSQL is available at `127.0.0.1:5432` with `gila` as the default database, username, and password.
 
 Compose waits for PostgreSQL health. The Java services can take a few more seconds to accept requests. If the storefront returns a gateway error during startup, check readiness and reload:
 
