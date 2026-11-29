@@ -9,44 +9,74 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.Optional;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
-import org.hibernate.exception.ConstraintViolationException;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
-class CatalogService {
+public class CatalogService {
 
     private final EntityManager products;
     private final InventoryService inventory;
+    private final JdbcClient database;
 
-    CatalogService(EntityManager products, InventoryService inventory) {
+    CatalogService(EntityManager products, InventoryService inventory, JdbcClient database) {
         this.products = products;
         this.inventory = inventory;
+        this.database = database;
     }
 
     @Transactional
-    public ProductResponse create(String sku, CatalogDetails details, int stock) {
-        String normalizedSku = sku.strip().toUpperCase(Locale.ROOT);
-        if (normalizedSku.length() > 100 || normalizedSku.isBlank()) {
-            throw CatalogException.invalid("sku", "Normalized SKU must be nonblank and at most 100 characters");
+    public ProductResponse create(ProductInput input) {
+        String sku = ProductInput.normalizeSku(input.sku());
+        if (sku.length() > 100) {
+            throw CatalogException.invalid("sku", "Normalized SKU must be at most 100 characters");
         }
 
-        Product product = new Product(normalizedSku, details, now());
-        try {
-            products.persist(product);
-            products.flush();
-        } catch (ConstraintViolationException exception) {
-            if ("product_sku_key".equals(exception.getConstraintName())) {
-                throw new CatalogException(409, "SKU_ALREADY_EXISTS", "The SKU is already reserved.");
-            }
-            throw exception;
+        long id = insertProduct(sku, input).orElseThrow(() ->
+                new CatalogException(409, "SKU_ALREADY_EXISTS", "The SKU is already reserved."));
+        return ProductResponse.from(products.find(Product.class, id), input.stock());
+    }
+
+    @Transactional
+    public ImportOutcome importProduct(ProductInput input) {
+        String sku = ProductInput.normalizeSku(input.sku());
+        if (insertProduct(sku, input).isPresent()) {
+            return ImportOutcome.CREATED;
         }
-        inventory.initializeStock(product.id, stock);
-        return ProductResponse.from(product, stock);
+
+        Product product = products.createQuery("select p from Product p where p.sku = :sku", Product.class)
+                .setParameter("sku", sku).setLockMode(LockModeType.PESSIMISTIC_WRITE).getSingleResult();
+        if (product.deletedAt != null) {
+            return ImportOutcome.PRODUCT_DELETED;
+        }
+        product.replace(input.details(), now());
+        inventory.increaseStock(product.id, input.stock());
+        return ImportOutcome.UPDATED;
+    }
+
+    private Optional<Long> insertProduct(String sku, ProductInput input) {
+        OffsetDateTime timestamp = now().atOffset(ZoneOffset.UTC);
+        Optional<Long> id = database.sql("""
+                INSERT INTO product (sku, name, description, category, price, weight_kg, created_at, updated_at)
+                VALUES (:sku, :name, :description, :category, :price, :weightKg, :now, :now)
+                ON CONFLICT (sku) DO NOTHING
+                RETURNING id
+                """).param("sku", sku).param("name", input.name()).param("description", input.description())
+                .param("category", input.category()).param("price", input.price()).param("weightKg", input.weightKg())
+                .param("now", timestamp).query(Long.class).optional();
+        id.ifPresent(productId -> inventory.initializeStock(productId, input.stock()));
+        return id;
+    }
+
+    public enum ImportOutcome {
+        CREATED, UPDATED, PRODUCT_DELETED
     }
 
     @Transactional(readOnly = true)

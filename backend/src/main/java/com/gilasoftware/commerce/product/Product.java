@@ -26,12 +26,6 @@ class Product {
     protected Product() {
     }
 
-    Product(String sku, CatalogDetails details, Instant now) {
-        this.sku = sku;
-        this.createdAt = now;
-        replace(details, now);
-    }
-
     void replace(CatalogDetails details, Instant now) {
         name = details.name();
         description = details.description();

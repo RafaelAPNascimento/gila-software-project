@@ -2,6 +2,9 @@ package com.gilasoftware.commerce;
 
 import com.gilasoftware.commerce.customer.CustomerService;
 import com.gilasoftware.commerce.inventory.InventoryService;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -14,6 +17,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
@@ -57,7 +61,7 @@ class CatalogIntegrationTest {
 
     @BeforeEach
     void resetDatabase() {
-        database.sql("TRUNCATE inventory, product, customer RESTART IDENTITY").update();
+        database.sql("TRUNCATE import_error, inventory, product, customer RESTART IDENTITY").update();
     }
 
     @Test
@@ -142,6 +146,78 @@ class CatalogIntegrationTest {
         assertThat(ids.getFirst()).isEqualTo(ids.getLast());
         assertThat(customers.findOrCreate("Changed", "customer@example.com")).isEqualTo(ids.getFirst());
         assertThat(database.sql("SELECT name FROM customer").query(String.class).single()).isEqualTo("Original");
+    }
+
+    @Test
+    void importsTheSuppliedCsvAndAddsStockOnReupload() throws Exception {
+        byte[] fixture = Files.readAllBytes(Path.of("../rules/Code Challenge E-Commerce.csv"));
+        http.perform(multipart(PRODUCTS + "/import").file(csv(fixture)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalRecords").value(97))
+                .andExpect(jsonPath("$.created").value(84)).andExpect(jsonPath("$.updated").value(0))
+                .andExpect(jsonPath("$.failed").value(13));
+        http.perform(multipart(PRODUCTS + "/import").file(csv(fixture)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.created").value(0))
+                .andExpect(jsonPath("$.updated").value(84)).andExpect(jsonPath("$.failed").value(13));
+        http.perform(get(PRODUCTS).param("search", "RS-001")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].stock").value(300));
+        http.perform(get(PRODUCTS).param("search", "CB-010")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].description").value("Single origin, medium roast, 1kg bag"));
+        assertThat(database.sql("SELECT count(*) FROM import_error").query(Long.class).single()).isEqualTo(26L);
+    }
+
+    @Test
+    void rejectsMalformedCsvBeforeApplyingAnyRows() throws Exception {
+        String malformed = "name,sku,description,category,price,stock,weight_kg\n"
+                + "Desk,VALID,,Office,10,2,1\n"
+                + "\"Unclosed,INVALID,,Office,10,1,1";
+        http.perform(multipart(PRODUCTS + "/import").file(csv(malformed.getBytes(StandardCharsets.UTF_8))))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.code").value("INVALID_CSV"))
+                .andExpect(jsonPath("$.instance").value(PRODUCTS + "/import"));
+        assertThat(database.sql("SELECT count(*) FROM product").query(Long.class).single()).isZero();
+        assertThat(database.sql("SELECT count(*) FROM import_error").query(Long.class).single()).isZero();
+    }
+
+    @Test
+    void recordsIndividualFailuresWithoutLosingOtherRows() throws Exception {
+        create("Old", "DELETED", 1);
+        http.perform(delete(PRODUCTS + "/1")).andExpect(status().isNoContent());
+        create("Before overflow", "FULL", Integer.MAX_VALUE);
+        String csv = """
+                sku,name,description,category,price,stock,weight_kg
+                id,Invalid first,,Office,free,2,1
+                 ID ,Valid duplicate,,Office,10,2,1
+
+                DELETED,Deleted,,Office,10,2,1
+                FULL,Blocked edit,,Office,10,1,1
+                OK,Success,,Office,10,2,1
+                SHORT,Missing columns
+                """;
+        http.perform(multipart(PRODUCTS + "/import").file(csv(("\uFEFF" + csv).getBytes(StandardCharsets.UTF_8))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalRecords").value(6))
+                .andExpect(jsonPath("$.created").value(1)).andExpect(jsonPath("$.failed").value(5));
+        assertThat(database.sql("SELECT error_type FROM import_error ORDER BY row_number").query(String.class).list())
+                .containsExactly("VALIDATION_ERROR", "DUPLICATE_SKU_IN_FILE", "PRODUCT_DELETED", "PERSISTENCE_ERROR",
+                        "INVALID_COLUMN_COUNT");
+        http.perform(get(PRODUCTS + "/2")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.name").value("Before overflow"))
+                .andExpect(jsonPath("$.stock").value(Integer.MAX_VALUE));
+    }
+
+    @Test
+    void rejectsMissingUnsupportedAndOversizedUploads() throws Exception {
+        http.perform(multipart(PRODUCTS + "/import")).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_CSV"));
+        http.perform(multipart(PRODUCTS + "/import").file(
+                        new MockMultipartFile("file", "document.pdf", "application/pdf", new byte[]{1})))
+                .andExpect(status().isUnsupportedMediaType());
+        http.perform(multipart(PRODUCTS + "/import").file(csv(new byte[5 * 1024 * 1024 + 1])))
+                .andExpect(status().isPayloadTooLarge()).andExpect(jsonPath("$.code").value("UPLOAD_TOO_LARGE"));
+    }
+
+    private static MockMultipartFile csv(byte[] bytes) {
+        return new MockMultipartFile("file", "products.csv", "text/csv", bytes);
     }
 
     private void create(String name, String sku, int stock) throws Exception {
