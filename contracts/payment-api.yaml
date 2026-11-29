@@ -1,0 +1,125 @@
+openapi: 3.1.1
+info:
+  title: Gila Mock Payment API
+  version: 1.0.0
+  description: Internal simulated payment service for a single implicit currency.
+servers:
+  - url: http://payment-mock:8080
+tags:
+  - name: Payments
+paths:
+  /api/v1/payments:
+    post:
+      tags: [Payments]
+      operationId: processPayment
+      summary: Simulate a payment for an order
+      description: |
+        PAYMENT_MODE selects APPROVED (default), DECLINED, or ERROR (HTTP 500).
+        Definitive results are stored atomically in memory by order ID. A replay returns
+        the original result, including amount and timestamp, without comparing payloads.
+        Results are lost on restart. PAYMENT_DELAY_MS is a nonnegative delay in milliseconds
+        (default 0) applied after storing a definitive result.
+
+        The commerce backend verifies the response schema, orderId, and amount. Only a
+        valid approval or decline is definitive. Network failures, timeouts, unexpected
+        status codes, and invalid bodies leave checkout pending. The backend does not
+        retry automatically.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: String representation of the orderId in the request body. The values must match.
+          schema:
+            type: string
+            pattern: '^[1-9][0-9]{0,18}$'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentRequest'
+      responses:
+        '200':
+          description: Definitive simulated outcome, including an explicit decline or its replay.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentResponse'
+        '400':
+          description: Invalid request or missing, invalid, or mismatched idempotency key.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+                properties:
+                  status: {const: 400}
+        '415':
+          description: Unsupported request media type.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+                properties:
+                  status: {const: 415}
+        '500':
+          description: Mock error mode or unexpected internal error. The response omits internal exception details.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+                properties:
+                  status: {const: 500}
+components:
+  schemas:
+    OrderId:
+      type: integer
+      format: int64
+      minimum: 1
+      maximum: 9223372036854775807
+    Amount:
+      type: number
+      exclusiveMinimum: 0
+      multipleOf: 0.01
+      description: Positive decimal with at most two fractional digits.
+    PaymentRequest:
+      type: object
+      required: [orderId, amount]
+      properties:
+        orderId: {$ref: '#/components/schemas/OrderId'}
+        amount: {$ref: '#/components/schemas/Amount'}
+    PaymentResponse:
+      type: object
+      required: [paymentId, orderId, amount, status, processedAt]
+      properties:
+        paymentId: {type: string, format: uuid}
+        orderId: {$ref: '#/components/schemas/OrderId'}
+        amount: {$ref: '#/components/schemas/Amount'}
+        status: {type: string, enum: [APPROVED, DECLINED]}
+        processedAt:
+          type: string
+          format: date-time
+          description: ISO 8601 timestamp in UTC.
+    Problem:
+      type: object
+      required: [type, title, status, detail, instance, code]
+      properties:
+        type: {type: string, const: 'about:blank'}
+        title: {type: string}
+        status: {type: integer, minimum: 400, maximum: 599}
+        detail: {type: string}
+        instance: {type: string, format: uri-reference}
+        code: {type: string}
+        errors:
+          type: array
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field: {type: string}
+              message: {type: string}
+      allOf:
+        - if:
+            properties:
+              code: {const: VALIDATION_ERROR}
+          then:
+            required: [errors]

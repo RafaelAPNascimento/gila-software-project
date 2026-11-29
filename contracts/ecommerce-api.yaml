@@ -1,0 +1,545 @@
+openapi: 3.1.1
+info:
+  title: Gila E-Commerce API
+  version: 1.0.0
+  description: Catalog, inventory-backed product import, and checkout in a single implicit currency.
+tags:
+  - name: Products
+  - name: Orders
+paths:
+  /api/v1/products:
+    get:
+      tags: [Products]
+      operationId: listProducts
+      summary: Search and list active products
+      description: >
+        Filters are combined with AND. Search matches a literal substring in name, SKU, or
+        category. Deleted products are excluded and products with zero stock are included.
+        The secondary sort is id ascending. Out-of-range pages have empty items and the
+        actual total. The count and page may observe different snapshots under concurrent writes.
+      parameters:
+        - name: search
+          in: query
+          description: Case-insensitive literal substring. Trim whitespace and treat a blank value as absent.
+          schema: {type: string, maxLength: 255}
+        - name: category
+          in: query
+          description: Exact case-insensitive category match.
+          schema: {type: string, maxLength: 100}
+        - name: minPrice
+          in: query
+          description: Inclusive lower bound, at most two fractional digits. Must not exceed maxPrice when both are supplied.
+          schema:
+            $ref: '#/components/schemas/PriceFilter'
+        - name: maxPrice
+          in: query
+          description: Inclusive upper bound, at most two fractional digits.
+          schema:
+            $ref: '#/components/schemas/PriceFilter'
+        - name: limit
+          in: query
+          schema: {type: integer, format: int32, minimum: 1, maximum: 100, default: 20}
+        - name: offset
+          in: query
+          schema:
+            $ref: '#/components/schemas/NonnegativeInt32'
+            default: 0
+        - name: sortBy
+          in: query
+          schema: {type: string, enum: [name, price, createdAt], default: name}
+        - name: sortDirection
+          in: query
+          schema: {type: string, enum: [asc, desc], default: asc}
+      responses:
+        '200':
+          description: Product page and pagination metadata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductPage'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      tags: [Products]
+      operationId: createProduct
+      summary: Create a product and its inventory atomically
+      description: The SKU is trimmed, uppercased, and unique across active and deleted products.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProductRequest'
+      responses:
+        '201':
+          description: Product and inventory created.
+          headers:
+            Location:
+              required: true
+              description: Relative URI of the created product at /api/v1/products/{id}.
+              schema: {type: string, format: uri-reference}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: The normalized SKU is already reserved by a product.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+                properties:
+                  status: {const: 409}
+                  code: {const: SKU_ALREADY_EXISTS}
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/products/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/PositiveId'
+    get:
+      tags: [Products]
+      operationId: getProduct
+      summary: Retrieve an active product and its available stock
+      responses:
+        '200':
+          $ref: '#/components/responses/Product'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/ProductNotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    put:
+      tags: [Products]
+      operationId: replaceProduct
+      summary: Replace editable fields of an active product
+      description: >
+        Last write wins. Omitted or null description clears it. SKU and stock cannot be
+        edited through this operation. createdAt is preserved and updatedAt is updated.
+        Historical order snapshots are unaffected.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplaceProductRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/Product'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/ProductNotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags: [Products]
+      operationId: deleteProduct
+      summary: Soft-delete a product
+      description: >
+        Preserve SKU, inventory, and order history. Repeat deletion preserves timestamps.
+        A product with stock or a pending order can be deleted. Existing pending orders
+        may finish, and an explicit decline can restore stock even after deletion.
+      responses:
+        '204':
+          description: Product deleted or already deleted.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: No product has ever existed with this ID.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProductNotFoundProblem'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/products/import:
+    post:
+      tags: [Products]
+      operationId: importProducts
+      summary: Import products from a CSV file synchronously
+      description: |
+        Upload a nonempty UTF-8 CSV (optional BOM), up to 5 MB, with comma delimiters and
+        double-quoted fields. The exact headers, in any order, are name, sku, description,
+        category, price, stock, and weight_kg. Empty lines are ignored. Missing, extra, or
+        duplicate headers, header-only files, invalid encoding, and malformed syntax are
+        rejected before any write. A wrong column count is a row error when record
+        boundaries remain reliable. Product validation matches creation. Decimals use
+        a period and currency symbols are rejected.
+
+        The first occurrence claims its normalized SKU even if the row is invalid.
+        Valid rows commit independently. New SKUs create products and inventory.
+        Existing active SKUs update catalog fields and add stock. Deleted SKUs fail.
+        Recoverable failures are recorded independently, one per logical record
+        (header = 1), using VALIDATION_ERROR, INVALID_COLUMN_COUNT, DUPLICATE_SKU_IN_FILE,
+        PRODUCT_DELETED, or PERSISTENCE_ERROR. A fatal failure stops the import and leaves
+        earlier commits intact. The server does not keep the file. Uploading the same
+        file again can add stock again.
+        Clients must not retry automatically.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  description: Original CSV bytes.
+                  contentMediaType: text/csv
+      responses:
+        '200':
+          description: Import completed, including when every record failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportSummary'
+        '400':
+          description: Missing or empty file, or a structural or encoding error. Structural CSV errors use INVALID_CSV.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+                properties:
+                  status: {const: 400}
+        '413':
+          description: CSV exceeds the 5 MB upload limit.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+                properties:
+                  status: {const: 413}
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          description: Unexpected failure. Earlier committed rows may remain applied.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+                properties:
+                  status: {const: 500}
+  /api/v1/orders:
+    post:
+      tags: [Orders]
+      operationId: checkout
+      summary: Create or replay a checkout
+      description: |
+        Uses current catalog prices and persists order snapshots and all stock reservations
+        atomically before calling payment. A definitive decline restores reservations once.
+        An unverified payment result leaves the order pending and stock reserved.
+
+        An existing key returns the original order with its current status, even if a
+        valid request has changed. Only the request that creates the order calls payment.
+
+        The frontend stores the original key and payload in sessionStorage for the active
+        attempt and uses a 15-second UI timeout. Manual retry uses the same key and payload.
+        Neither checkout nor payment is retried automatically. A timeout without a response
+        does not confirm receipt of an order. Confirmation clears the cart. Decline
+        preserves the cart and allows a new attempt with a new key. Insufficient stock
+        preserves the cart and refreshes availability. While the outcome is pending,
+        the frontend prevents accidental new purchases and distinguishes an acknowledged
+        order from an attempt that received no response.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: UUID for the logical checkout attempt.
+          schema: {type: string, format: uuid}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckoutRequest'
+      responses:
+        '200':
+          description: Existing order for the key, with its current status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResponse'
+        '201':
+          description: Newly persisted order. Check the response status field for the payment outcome.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '404':
+          description: A requested product is missing or deleted.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/OrderProductProblem'
+                properties:
+                  status: {const: 404}
+                  code: {const: PRODUCT_NOT_FOUND}
+        '409':
+          description: A requested product has insufficient stock.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/OrderProductProblem'
+                properties:
+                  status: {const: 409}
+                  code: {const: INSUFFICIENT_STOCK}
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+components:
+  schemas:
+    PositiveId:
+      type: integer
+      format: int64
+      minimum: 1
+      maximum: 9223372036854775807
+    NonnegativeInt32:
+      type: integer
+      format: int32
+      minimum: 0
+      maximum: 2147483647
+    PositiveInt32:
+      $ref: '#/components/schemas/NonnegativeInt32'
+      minimum: 1
+    UtcTimestamp:
+      type: string
+      format: date-time
+      description: ISO 8601 timestamp in UTC.
+    Name:
+      type: string
+      maxLength: 255
+      pattern: '\S'
+    Sku:
+      type: string
+      maxLength: 100
+      pattern: '\S'
+      description: Trimmed and uppercased on input.
+    Description:
+      type: [string, 'null']
+      maxLength: 2000
+    Category:
+      type: string
+      maxLength: 100
+      pattern: '\S'
+    Money:
+      type: number
+      exclusiveMinimum: 0
+      maximum: 99999999999999999.99
+      multipleOf: 0.01
+      description: Positive decimal compatible with NUMERIC(19,2), with at most two fractional digits.
+    PriceFilter:
+      type: number
+      minimum: 0
+      multipleOf: 0.01
+    WeightKg:
+      type: number
+      exclusiveMinimum: 0
+      maximum: 9999999.999
+      multipleOf: 0.001
+      description: Positive decimal compatible with NUMERIC(10,3), with at most three fractional digits.
+    CreateProductRequest:
+      type: object
+      required: [name, sku, category, price, stock, weightKg]
+      properties:
+        name: {$ref: '#/components/schemas/Name'}
+        sku: {$ref: '#/components/schemas/Sku'}
+        description: {$ref: '#/components/schemas/Description'}
+        category: {$ref: '#/components/schemas/Category'}
+        price: {$ref: '#/components/schemas/Money'}
+        stock: {$ref: '#/components/schemas/NonnegativeInt32'}
+        weightKg: {$ref: '#/components/schemas/WeightKg'}
+    ReplaceProductRequest:
+      type: object
+      additionalProperties: false
+      required: [name, category, price, weightKg]
+      properties:
+        name: {$ref: '#/components/schemas/Name'}
+        description: {$ref: '#/components/schemas/Description'}
+        category: {$ref: '#/components/schemas/Category'}
+        price: {$ref: '#/components/schemas/Money'}
+        weightKg: {$ref: '#/components/schemas/WeightKg'}
+    ProductResponse:
+      $ref: '#/components/schemas/CreateProductRequest'
+      required: [id, description, createdAt, updatedAt]
+      properties:
+        id: {$ref: '#/components/schemas/PositiveId'}
+        stock:
+          $ref: '#/components/schemas/NonnegativeInt32'
+          description: Available quantity.
+        createdAt: {$ref: '#/components/schemas/UtcTimestamp'}
+        updatedAt: {$ref: '#/components/schemas/UtcTimestamp'}
+    ProductPage:
+      type: object
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/ProductResponse'}
+        total: {type: integer, format: int64, minimum: 0, maximum: 9223372036854775807}
+        limit: {type: integer, format: int32, minimum: 1, maximum: 100}
+        offset: {$ref: '#/components/schemas/NonnegativeInt32'}
+    ImportSummary:
+      type: object
+      description: Counts exclude empty lines. totalRecords equals created plus updated plus failed.
+      required: [importId, totalRecords, created, updated, failed]
+      properties:
+        importId: {type: string, format: uuid}
+        totalRecords: {$ref: '#/components/schemas/PositiveInt32'}
+        created: {$ref: '#/components/schemas/NonnegativeInt32'}
+        updated: {$ref: '#/components/schemas/NonnegativeInt32'}
+        failed: {$ref: '#/components/schemas/NonnegativeInt32'}
+    CheckoutRequest:
+      type: object
+      additionalProperties: false
+      required: [customer, items]
+      properties:
+        customer:
+          type: object
+          additionalProperties: false
+          required: [name, email]
+          properties:
+            name: {$ref: '#/components/schemas/Name'}
+            email:
+              type: string
+              format: email
+              maxLength: 254
+              description: Trimmed and lowercased. Reusing a customer preserves the existing name.
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          description: Each productId must appear only once, regardless of quantity.
+          items:
+            type: object
+            additionalProperties: false
+            required: [productId, quantity]
+            properties:
+              productId: {$ref: '#/components/schemas/PositiveId'}
+              quantity: {$ref: '#/components/schemas/PositiveInt32'}
+    OrderResponse:
+      type: object
+      additionalProperties: false
+      required: [id, status, items, total, createdAt, updatedAt]
+      properties:
+        id: {$ref: '#/components/schemas/PositiveId'}
+        status: {type: string, enum: [PENDING_PAYMENT, CONFIRMED, PAYMENT_FAILED]}
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/OrderItem'
+        total:
+          $ref: '#/components/schemas/Money'
+          description: Sum of item subtotals.
+        createdAt: {$ref: '#/components/schemas/UtcTimestamp'}
+        updatedAt: {$ref: '#/components/schemas/UtcTimestamp'}
+    OrderItem:
+      type: object
+      additionalProperties: false
+      required: [productId, name, sku, unitPrice, quantity, subtotal]
+      properties:
+        productId: {$ref: '#/components/schemas/PositiveId'}
+        name: {$ref: '#/components/schemas/Name'}
+        sku: {$ref: '#/components/schemas/Sku'}
+        unitPrice: {$ref: '#/components/schemas/Money'}
+        quantity: {$ref: '#/components/schemas/PositiveInt32'}
+        subtotal:
+          $ref: '#/components/schemas/Money'
+          description: Snapshot unit price multiplied by quantity.
+    Problem:
+      type: object
+      required: [type, title, status, detail, instance, code]
+      properties:
+        type: {type: string, const: 'about:blank'}
+        title: {type: string}
+        status: {type: integer, minimum: 400, maximum: 599}
+        detail: {type: string}
+        instance: {type: string, format: uri-reference}
+        code: {type: string}
+        errors:
+          type: array
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field: {type: string}
+              message: {type: string}
+      allOf:
+        - if:
+            properties:
+              code: {const: VALIDATION_ERROR}
+          then:
+            required: [errors]
+    ProductNotFoundProblem:
+      $ref: '#/components/schemas/Problem'
+      properties:
+        status: {const: 404}
+        code: {const: PRODUCT_NOT_FOUND}
+    OrderProductProblem:
+      $ref: '#/components/schemas/Problem'
+      required: [productId]
+      properties:
+        productId: {$ref: '#/components/schemas/PositiveId'}
+  responses:
+    Product:
+      description: Active product and available stock.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ProductResponse'
+    BadRequest:
+      description: Invalid request or malformed input.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+            properties:
+              status: {const: 400}
+    ValidationError:
+      description: Request validation failed.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+            properties:
+              status: {const: 400}
+              code: {const: VALIDATION_ERROR}
+    ProductNotFound:
+      description: Product is missing or deleted.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProductNotFoundProblem'
+    UnsupportedMediaType:
+      description: Unsupported request media type or upload format.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+            properties:
+              status: {const: 415}
+    InternalError:
+      description: Unexpected internal error. The response omits internal exception details.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+            properties:
+              status: {const: 500}
