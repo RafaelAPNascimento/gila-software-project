@@ -1,0 +1,176 @@
+package com.gilasoftware.commerce;
+
+import com.gilasoftware.commerce.customer.CustomerService;
+import com.gilasoftware.commerce.inventory.InventoryService;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.springframework.http.MediaType.APPLICATION_JSON;
+import static org.springframework.http.MediaType.APPLICATION_PROBLEM_JSON;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+@Testcontainers
+class CatalogIntegrationTest {
+
+    private static final String PRODUCTS = "/api/v1/products";
+    private static final String DETAILS = """
+            {"name":"New Desk","category":"Office","price":29.99,"weightKg":1.25}
+            """;
+
+    @Container
+    static final PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:18-bookworm");
+
+    @DynamicPropertySource
+    static void databaseProperties(DynamicPropertyRegistry properties) {
+        properties.add("spring.datasource.url", postgres::getJdbcUrl);
+        properties.add("spring.datasource.username", postgres::getUsername);
+        properties.add("spring.datasource.password", postgres::getPassword);
+    }
+
+    @Autowired MockMvc http;
+    @Autowired JdbcClient database;
+    @Autowired InventoryService inventory;
+    @Autowired CustomerService customers;
+    @Autowired TransactionTemplate transaction;
+
+    @BeforeEach
+    void resetDatabase() {
+        database.sql("TRUNCATE inventory, product, customer RESTART IDENTITY").update();
+    }
+
+    @Test
+    void createsReplacesAndSoftDeletesWithoutReleasingSkuOrInventory() throws Exception {
+        http.perform(post(PRODUCTS).contentType(APPLICATION_JSON).content(product("Desk", " a-1 ", 5)))
+                .andExpect(status().isCreated()).andExpect(header().string("Location", PRODUCTS + "/1"))
+                .andExpect(jsonPath("$.sku").value("A-1")).andExpect(jsonPath("$.stock").value(5))
+                .andExpect(jsonPath("$.description").value("Original"));
+        http.perform(get(PRODUCTS + "/1")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.price").value(29.99));
+        http.perform(put(PRODUCTS + "/1").contentType(APPLICATION_JSON).content(DETAILS))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.name").value("New Desk"))
+                .andExpect(jsonPath("$.stock").value(5)).andExpect(jsonPath("$.description").value((Object) null));
+
+        http.perform(delete(PRODUCTS + "/1")).andExpect(status().isNoContent());
+        var deletedAt = database.sql("SELECT deleted_at FROM product WHERE id = 1").query(java.time.OffsetDateTime.class).single();
+        http.perform(delete(PRODUCTS + "/1")).andExpect(status().isNoContent());
+        assertThat(database.sql("SELECT deleted_at FROM product WHERE id = 1").query(java.time.OffsetDateTime.class).single())
+                .isEqualTo(deletedAt);
+        assertThat(inventory.availableStock(Set.of(1L))).containsEntry(1L, 5);
+        http.perform(get(PRODUCTS + "/1")).andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("PRODUCT_NOT_FOUND"));
+        http.perform(post(PRODUCTS).contentType(APPLICATION_JSON).content(product("Duplicate", "a-1", 1)))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("SKU_ALREADY_EXISTS"));
+    }
+
+    @Test
+    void searchesLiterallyAndKeepsPageOrderingAndTotals() throws Exception {
+        create("Desk 100%_A", "A1", 0);
+        create("Desk 100%_A", "A2", 2);
+        create("Desk 100XXA", "B", 1);
+        create("Desk 100%_A", "DELETED", 1);
+        http.perform(delete(PRODUCTS + "/4")).andExpect(status().isNoContent());
+
+        http.perform(get(PRODUCTS).param("search", "  %_a  ").param("category", "office")
+                        .param("minPrice", "29.99").param("maxPrice", "29.99")
+                        .param("sortBy", "price").param("sortDirection", "desc").param("limit", "1"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].id").value(1))
+                .andExpect(jsonPath("$.items[0].stock").value(0)).andExpect(jsonPath("$.total").value(2));
+        http.perform(get(PRODUCTS).param("search", "%_a").param("offset", "9"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items").isEmpty())
+                .andExpect(jsonPath("$.total").value(2)).andExpect(jsonPath("$.limit").value(20))
+                .andExpect(jsonPath("$.offset").value(9));
+    }
+
+    @Test
+    void rejectsInvalidRequestsWithProblemDetails() throws Exception {
+        http.perform(get(PRODUCTS).param("sortBy", "sku"))
+                .andExpect(status().isBadRequest()).andExpect(content().contentTypeCompatibleWith(APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.type").value("about:blank")).andExpect(jsonPath("$.instance").value(PRODUCTS))
+                .andExpect(jsonPath("$.code").value("VALIDATION_ERROR")).andExpect(jsonPath("$.errors[0].field").value("sortBy"));
+        http.perform(put(PRODUCTS + "/1").contentType(APPLICATION_JSON)
+                        .content(DETAILS.replace("\"New Desk\"", "\"New Desk\",\"stock\":5")))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.instance").value(PRODUCTS + "/1"));
+        http.perform(post(PRODUCTS).contentType("text/plain").content("not JSON"))
+                .andExpect(status().isUnsupportedMediaType())
+                .andExpect(content().contentTypeCompatibleWith(APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.code").value("UNSUPPORTED_MEDIA_TYPE"));
+        http.perform(post(PRODUCTS).contentType(APPLICATION_JSON)
+                        .content(product("Desk", "A1", 1).replace("29.99", "29.999")))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.errors[0].field").value("price"));
+        http.perform(post(PRODUCTS).contentType(APPLICATION_JSON)
+                        .content(product("Desk", "A1", 1).replace("\"stock\":1", "\"stock\":1.9")))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void stockUpdatesAreAtomicAndJoinCallerTransactions() throws Exception {
+        create("Desk", "A1", 1);
+        assertThat(race(() -> inventory.reserveStock(1, 1))).containsExactlyInAnyOrder(true, false);
+        inventory.increaseStock(1, 2);
+        assertThatThrownBy(() -> transaction.executeWithoutResult(status -> {
+            inventory.reserveStock(1, 2);
+            throw new IllegalStateException("rollback");
+        })).isInstanceOf(IllegalStateException.class);
+        assertThat(inventory.availableStock(Set.of(1L))).containsEntry(1L, 2);
+    }
+
+    @Test
+    void concurrentCustomerRequestsReuseNormalizedEmailAndRetainOriginalName() throws Exception {
+        var ids = race(() -> customers.findOrCreate("Original", "  CUSTOMER@Example.com  "));
+        assertThat(ids.getFirst()).isEqualTo(ids.getLast());
+        assertThat(customers.findOrCreate("Changed", "customer@example.com")).isEqualTo(ids.getFirst());
+        assertThat(database.sql("SELECT name FROM customer").query(String.class).single()).isEqualTo("Original");
+    }
+
+    private void create(String name, String sku, int stock) throws Exception {
+        http.perform(post(PRODUCTS).contentType(APPLICATION_JSON).content(product(name, sku, stock)))
+                .andExpect(status().isCreated());
+    }
+
+    private static String product(String name, String sku, int stock) {
+        return """
+                {"name":"%s","sku":"%s","description":"Original","category":"Office","price":29.99,"stock":%d,"weightKg":1.25}
+                """.formatted(name, sku, stock);
+    }
+
+    private static <T> List<T> race(Callable<T> operation) throws Exception {
+        var ready = new CountDownLatch(2);
+        var start = new CountDownLatch(1);
+        Callable<T> concurrentOperation = () -> {
+            ready.countDown();
+            if (!start.await(10, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Timed out waiting for the race");
+            }
+            return operation.call();
+        };
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var first = executor.submit(concurrentOperation);
+            var second = executor.submit(concurrentOperation);
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            return List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
+        }
+    }
+}

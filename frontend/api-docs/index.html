@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Gila API contracts</title>
+    <link rel="stylesheet" href="./swagger-ui.css" />
+  </head>
+  <body>
+    <div id="swagger-ui"></div>
+    <script src="./swagger-ui-bundle.js"></script>
+    <script src="./swagger-ui-standalone-preset.js"></script>
+    <script>
+      SwaggerUIBundle({
+        dom_id: '#swagger-ui',
+        urls: [
+          { name: 'Commerce API', url: './ecommerce-api.yaml' },
+          { name: 'Payment API (internal)', url: './payment-api.yaml' },
+        ],
+        presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset],
+        layout: 'StandaloneLayout',
+        validatorUrl: null,
+      })
+    </script>
+  </body>
+</html>
