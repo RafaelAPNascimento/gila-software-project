@@ -3,3 +3,11 @@
 *.iml
 *.ipr
 *.iws
+
+# Build output
+target/
+node_modules/
+dist/
+
+# Local configuration
+.env
