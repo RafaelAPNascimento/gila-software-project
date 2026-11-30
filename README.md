@@ -57,7 +57,7 @@ flowchart LR
     Backend -->|"HTTP outside database transactions"| Payment["Spring Boot payment mock"]
 ```
 
-- The Java 25 backend is a modular monolith. Catalog, inventory, customer, orders, payment integration, and CSV import have separate responsibilities. Shared PostgreSQL transactions keep related writes atomic without introducing distributed transactions.
+- The Java 25 backend uses shared controller, application, domain, and infrastructure layers. Catalog, inventory, customer, checkout, payment, and CSV import use cases have distinct responsibilities. Shared PostgreSQL transactions keep related writes atomic.
 - The catalog uses database-backed filters and pagination. Soft deletion keeps the SKU reserved and preserves inventory and order history. Catalog updates leave SKU and stock unchanged.
 - Checkout commits the order, price snapshots, and inventory reservation before calling payment. A separate guarded transaction finalizes the order or restores stock on a definitive decline. A single local transaction across the whole flow would hold database locks during network I/O.
 - CSV import parses the file first and uses per-row transactions. A single transaction for the full file would discard valid rows when individual records fail.

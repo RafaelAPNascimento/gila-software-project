@@ -5,8 +5,8 @@ Status: APPROVED = explicitly agreed or established in discussion; PROPOSED = su
 | ID | Status | Decision and rationale |
 |---|---|---|
 | D01 | APPROVED | Small production-minded application; five-day deadline; simplicity and maintainability over speculative complexity. |
-| D02 | APPROVED | Modular monolith, separate frontend, one PostgreSQL DB; logical boundaries without distributed transactions. |
-| D03 | APPROVED | Product/Inventory separate domains, 1:1; module-owned persistence and business APIs; shared transaction manager. |
+| D02 | APPROVED | Single commerce backend, separate frontend, one PostgreSQL database, and shared local transactions. See D47 for the backend layout. |
+| D03 | APPROVED | Product and Inventory have distinct responsibilities and a 1:1 relationship. Use one transaction manager. D47 supersedes feature-module packaging. |
 | D04 | APPROVED | Orders and items persisted; multiple items, product reference and historical name/SKU/price snapshots. |
 | D05 | APPROVED | Reserve stock before payment; atomic conditional UPDATE under READ COMMITTED; ascending product IDs; rollback entire preparation on failure. |
 | D06 | APPROVED | External HTTP payment outside DB transaction; separate finalization; guarded terminal transitions and exactly-once stock restoration on explicit decline. |
@@ -36,7 +36,7 @@ Status: APPROVED = explicitly agreed or established in discussion; PROPOSED = su
 | D30 | DEFERRED | Scheduled reconciliation, transactional outbox, webhook, automatic reservation expiry, email delivery; pending screen chosen instead. |
 | D31 | DEFERRED | Microservices, broker, cache, search engine, Kubernetes, advanced Docker optimization; no current justification. |
 | D32 | APPROVED | Repository renamed to `gila-software-project`. |
-| D33 | APPROVED | Use DDD in the commerce backend, pragmatically and without unnecessary abstractions; exact tactical patterns and layers remain open. |
+| D33 | APPROVED | Use DDD in the commerce backend, pragmatically and without unnecessary abstractions. See D47 for internal layers. |
 | D34 | APPROVED | Frontend must be clean, functional, sufficiently polished and as simple as possible; no unnecessary architectural complexity. See REQUIREMENTS.md. |
 | D35 | PROPOSED | Updated repository/frontend layout in ARCHITECTURE.md; keep backend and payment-mock initial scaffolding basic. Independent Maven projects, Nginx reverse proxy, exact frontend file organization and CI remain proposals. |
 | D36 | PROPOSED | Pin local Node version in .nvmrc and align Docker build after compatibility checks. User reports Node 26.13.1 and npm/npx 11.20.0. |
@@ -51,6 +51,7 @@ Status: APPROVED = explicitly agreed or established in discussion; PROPOSED = su
 | D44 | APPROVED | Checkout contract, status mapping, max 100 distinct items, snapshots, UUID replay, guarded compensation and product-specific errors. |
 | D45 | APPROVED | Checkout sessionStorage, 15-second frontend timeout, manual same-key retry, no automatic checkout/import retries. |
 | D46 | APPROVED | Prioritize working end-to-end happy paths and essential error handling that protects business invariants. Defer exhaustive edge-case exploration. |
+| D47 | APPROVED | Replace feature-package modules with shared controller, application, domain, and infrastructure layers in the commerce backend. Preserve public contracts, schema, and transaction semantics. |
 
 ## Accepted limitations to document
 
@@ -65,7 +66,7 @@ Status: APPROVED = explicitly agreed or established in discussion; PROPOSED = su
 
 1. Resolved. The supplied CSV is in `rules/` and the confirmed download date, November 25, 2026, is recorded in README.
 2. Verify exact compatible versions for the approved stack before pinning.
-3. Backend internal package structure, tactical DDD patterns and desired depth of Clean/Hexagonal layering; DDD itself is approved. Architectural enforcement optional, not finalized.
+3. Layering is resolved in D47. Architectural enforcement tooling remains optional.
 4. Remaining internal schema constraints and numeric overflow handling; approved external validation is in API_CONTRACTS.md.
 5. Generate and validate OpenAPI YAML specifications; exact OpenAPI version and validation tooling remain open.
 6. Precise locking and lock ordering for delete/import/checkout; concurrent SKU/customer upsert and duplicate order acquisition; deadlock policy.

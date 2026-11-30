@@ -2,9 +2,11 @@
 
 ## Approved direction
 
-Modular monolith for e-commerce, separate frontend and extremely small standalone mock payment application. One PostgreSQL database for e-commerce; no database per module. Four Docker Compose services: frontend, backend, PostgreSQL, payment mock. Payment mock is an external dependency simulation, not a reason to split the commerce backend into microservices.
+One commerce backend, one PostgreSQL database, a separate frontend, and a small standalone payment mock run as four Docker Compose services. The payment mock simulates an external HTTP dependency.
 
-Modules: product (catalog/CRUD/search), inventory (stock/reserve/release/increase), customer (deduplication), order (checkout/order state), payment (external HTTP integration), productimport (CSV parsing/validation/orchestration/errors). Each owns its persistence; other modules call exposed business operations, not repositories. Same transaction manager permits atomic cross-module operations. Do not introduce separate transactions merely because a module boundary is crossed. Interfaces are optional; a concrete public service is sufficient. DDD (Domain-Driven Design) is required for the commerce backend. Use business language, domain responsibilities, explicit invariants and business-oriented module contracts. Apply DDD pragmatically; do not equate it with a mandatory framework, elaborate aggregate hierarchy, or a separate service per domain. Exact internal package layout, tactical DDD patterns, Clean/Hexagonal layering and enforcement tooling remain unresolved. The payment mock remains deliberately minimal.
+The backend is one layered application under `com.gilasoftware.commerce`. The `controller` package owns HTTP endpoints and serialization. The `application` package coordinates catalog, inventory, customer, checkout, payment, and CSV import use cases in shared local transactions. The `domain` package owns business state, rules, and repository contracts. The `infrastructure` package implements persistence, CSV parsing, and payment transport. Dependencies point toward the application or domain contracts. Keep the existing JPA mapping on Product. Use concrete application services and introduce interfaces at I/O boundaries. The payment mock remains deliberately minimal.
+
+Keep endpoint controllers at the root of `controller`, with `dto`, `error`, and `config` for HTTP details. Group application classes under `service`, `model`, `port`, and `exception`. Use `domain.model` for business types, including their enums, and `domain.repository` for persistence contracts. Group infrastructure adapters under `csv`, `payment`, and `persistence`.
 
 ## Proposed repository layout
 
@@ -103,7 +105,7 @@ Separate container, real REST integration, minimal application, no DB/broker/aut
 
 ## Technology status
 
-Approved: Java/JDK 25, PostgreSQL, modular monolith, REST/HTTP payment integration, Docker Compose, multi-stage builds for all three application images, conventional base images, .dockerignore, non-root runtime users, explicit image versions, basic layer caching. BigDecimal and NUMERIC(19,2).
+Approved: Java/JDK 25, PostgreSQL, layered commerce backend, REST/HTTP payment integration, Docker Compose, multi-stage builds for all three application images, conventional base images, .dockerignore, non-root runtime users, explicit image versions, basic layer caching. BigDecimal and NUMERIC(19,2).
 
 Approved stack and tooling: Spring Boot 4.x, Spring MVC, Spring Data JPA/Hibernate, Jakarta Bean Validation, RestClient, Apache Commons CSV, Maven Wrapper, Flyway, Actuator, SLF4J/Logback, HikariCP, PostgreSQL JDBC driver, PostgreSQL 18; React/TypeScript/Vite/React Router/MUI/Fetch/npm, native React state/context; Java 25/Spring Boot MVC mock; JUnit Jupiter, Mockito, AssertJ, Testcontainers, MockMvc, WireMock; GitHub Actions; Nginx serving frontend. ArchUnit and JaCoCo are approved options. Use tooling only where needed and verify exact compatible versions before pinning. Git/GitHub required for submission.
 

@@ -30,7 +30,7 @@ or modifying their corresponding functionality.
 - Five-business-day senior backend take-home challenge: correctness, simplicity and maintainability before speculative extensibility or optimization.
 - Implement incrementally; prioritize business invariants and real PostgreSQL integration tests.
 - Do not silently promote proposals to approved decisions. See rules/DECISIONS.md for status and open questions.
-- Keep module persistence private; use business-oriented module contracts and shared local transactions.
+- Keep I/O implementations in infrastructure, expose use cases through application services, and use shared local transactions.
 - Do not add infrastructure or abstractions without a concrete current need.
 - Remove comments from application code as required by the challenge; explain rationale in documentation and use expressive names.
 - Keep README.md and BUGS.md accurate; distinguish implemented behavior from planned features and known limitations.
