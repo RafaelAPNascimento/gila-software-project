@@ -10,6 +10,9 @@ Install Docker with Compose v2, then run from the repository root:
 docker compose up --build -d --wait
 ```
 
+- `docker compose down` stops the stack and preserves the PostgreSQL data for the next startup.
+- `docker compose down --volumes` stops the stack and deletes the PostgreSQL data volume. Use this only when you want a fresh database on the next startup.
+
 Open [the storefront](http://localhost:8080) or [Swagger UI](http://localhost:8080/api-docs/). Swagger UI serves the original [commerce](contracts/ecommerce-api.yaml) and [payment](contracts/payment-api.yaml) contracts. The payment mock and backend are internal to the Compose network. For local tools such as pgAdmin, PostgreSQL is available at `127.0.0.1:5432` with `gila` as the default database, username, and password.
 
 Compose waits for PostgreSQL health. The Java services can take a few more seconds to accept requests. If the storefront returns a gateway error during startup, check readiness and reload:
@@ -20,7 +23,7 @@ docker compose exec -T frontend wget -qO- http://backend:8080/actuator/health
 docker compose exec -T frontend wget -qO- http://payment-mock:8080/actuator/health
 ```
 
-Both health endpoints return `UP` when ready. Copy [`.env.example`](.env.example) to `.env` to override local defaults, including the frontend port. Use `docker compose down` to stop the stack and preserve PostgreSQL data. Use `docker compose down --volumes` only to reset the local database.
+Both health endpoints return `UP` when ready. Copy [`.env.example`](.env.example) to `.env` to override local defaults, including the frontend port.
 
 ## Try the application
 
@@ -76,3 +79,14 @@ Run with JDK 25, Node 26.13.1, and Docker running. Backend tests use Testcontain
 ```
 
 For frontend development, run `nvm use` and `npm run dev` from `frontend/` after installing dependencies. Vite proxies API calls to the running Compose storefront on the default port 8080.
+
+### Verified results
+
+Verified on commit `162558d`. All 20 unit tests and 17 integration tests passed. The integration suite included 15 commerce tests backed by PostgreSQL Testcontainers and 2 payment mock tests.
+
+Browser verification used Chrome with an isolated Docker Compose stack:
+
+- **Product management and search** — Created, edited, and deleted a product. Verified case-insensitive SKU search and confirmed deleted products no longer appear in results.
+- **CSV import** — Uploaded the supplied sample and verified the summary of 84 created and 13 failed records, along with the expected stock on an imported product. The UI rejected an unterminated quoted field. The stray-quote case in [BUGS.md](BUGS.md) was reproduced.
+- **Cart** — Added and removed products, changed quantities, and verified the updated total.
+- **Checkout** — Completed a purchase with the mock set to approve. Verified the confirmed total, cart clearing, and stock deduction.
